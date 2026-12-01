@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 import qrcode
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters,
@@ -27,6 +27,7 @@ DB_PATH = os.getenv("DB_PATH", "store.db")
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or secrets.token_hex(24)
 WEBHOOK_PATH = "telegram"
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -124,11 +125,14 @@ def credit_wallet(user_id, amount, description):
             VALUES(?,?,'CREDIT',?)""", (user_id, amount, description))
 
 def main_keyboard(user_id):
-    rows = [
+    rows = []
+    if MINI_APP_URL.startswith("https://"):
+        rows.append([KeyboardButton("🐉 OPEN DRAGON STORE", web_app=WebAppInfo(url=MINI_APP_URL))])
+    rows.extend([
         ["🖤 My Wallet", "🟡 Add Money"],
         ["🛒 Buy Products", "📦 My Orders"],
         ["🎧 Support", "📜 Transaction History"],
-    ]
+    ])
     if user_id == ADMIN_ID:
         rows.append(["👑 Admin Panel"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -169,46 +173,35 @@ async def add_money_start(update, context):
         await update.message.reply_text("⚠️ Payment system configured nahi hai. Admin se contact karein.")
         return
     context.user_data.clear()
-    context.user_data["state"] = "waiting_amount"
-    await update.message.reply_text(
-        "🟡 <b>ADD MONEY</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-        "💰 Kitna amount add karna hai?\nExample: <code>500</code>\n\n"
-        "Amount bhejne ke baad DONE dabakar QR generate karein.",
-        parse_mode="HTML", reply_markup=back_markup())
-
-async def create_topup_qr(query, context, amount):
-    user = query.from_user
-    if not UPI_ID:
-        await query.answer("Payment setup missing.", show_alert=True)
-        return
-    if not isinstance(amount, int) or amount < 10 or amount > 100000:
-        await query.answer("Amount ₹10 se ₹1,00,000 ke beech hona chahiye.", show_alert=True)
-        return
+    user = update.effective_user
+    # Generic UPI QR: customer chooses the payment amount in their UPI app.
     with db() as con:
         cur = con.execute(
-            "INSERT INTO topups(user_id,amount,status) VALUES(?,?,'awaiting_screenshot')",
-            (user.id, amount))
+            "INSERT INTO topups(user_id,amount,status) VALUES(?,0,'awaiting_amount')",
+            (user.id,))
         topup_id = cur.lastrowid
+
     upi_url = "upi://pay?" + urlencode({
-        "pa": UPI_ID, "pn": PAYEE_NAME, "am": str(amount),
-        "cu": "INR", "tn": f"Wallet Topup {topup_id}"})
+        "pa": UPI_ID, "pn": PAYEE_NAME, "cu": "INR",
+        "tn": f"Wallet Topup {topup_id}"})
     qr = qrcode.make(upi_url)
     image = BytesIO()
     image.name = "payment_qr.png"
     qr.save(image, format="PNG")
     image.seek(0)
-    context.user_data["state"] = "waiting_screenshot"
+
+    context.user_data["state"] = "waiting_paid_amount"
     context.user_data["topup_id"] = topup_id
-    await query.answer("QR generated")
-    await query.message.reply_photo(
+    await update.message.reply_photo(
         photo=image,
-        caption=("🟡 <b>PAYMENT QR CODE</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-                 f"💰 Amount: <b>₹{amount}</b>\n🆔 Payment ID: <code>{topup_id}</code>\n"
+        caption=("🟡 <b>ADD MONEY — SCAN & PAY</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+                 f"🆔 Payment Request: <code>{topup_id}</code>\n"
                  f"🏦 UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
-                 "1️⃣ QR scan karke payment karein.\n"
-                 "2️⃣ Payment ke baad screenshot bhejein.\n"
-                 "3️⃣ Admin verify karke approve karega.\n\n"
-                 "⚠️ Screenshot se automatic wallet credit nahi hota."),
+                 "1️⃣ QR scan karein.\n"
+                 "2️⃣ UPI app mein apni payment amount khud enter karein.\n"
+                 "3️⃣ Payment ke baad yahan paid amount bhejein.\n"
+                 "4️⃣ Phir payment screenshot bhejein.\n\n"
+                 "⚠️ Admin verify karega, uske baad hi wallet credit hoga."),
         parse_mode="HTML", reply_markup=back_markup())
 
 async def receive_screenshot(update, context):
@@ -485,19 +478,23 @@ async def handle_text(update, context):
             return
         await save_keys(update, context)
         return
-    if state == "waiting_amount":
+    if state == "waiting_paid_amount":
         if not text.isdigit() or not (10 <= int(text) <= 100000):
-            await update.message.reply_text("₹10 se ₹1,00,000 ke beech valid amount bhejein.")
+            await update.message.reply_text("Payment ke baad ₹10 se ₹1,00,000 ke beech paid amount bhejein.")
             return
-        context.user_data["amount"] = int(text)
-        context.user_data["state"] = "confirm_amount"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ DONE — GENERATE QR", callback_data="topup_done")],
-            [InlineKeyboardButton("⬅️ BACK TO MENU", callback_data="home")]])
+        topup_id = context.user_data.get("topup_id")
+        with db() as con:
+            cur = con.execute("""UPDATE topups SET amount=?, status='awaiting_screenshot'
+                WHERE id=? AND user_id=? AND status='awaiting_amount'""",
+                (int(text), topup_id, user.id))
+            if cur.rowcount != 1:
+                context.user_data.clear()
+                await update.message.reply_text("Payment request expire ho gayi. Add Money dobara karein.")
+                return
+        context.user_data["state"] = "waiting_screenshot"
         await update.message.reply_text(
-            f"🟡 <b>CONFIRM ADD MONEY</b>\n\nAmount: <b>₹{int(text)}</b>\n\n"
-            "QR generate karne ke liye DONE dabayein.",
-            parse_mode="HTML", reply_markup=kb)
+            f"✅ Paid amount ₹{int(text)} save ho gaya.\n"
+            "Ab payment ka screenshot/photo bhejein. Admin verify karke approve karega.")
         return
     if state == "admin_waiting_user":
         if not is_admin(user.id):
@@ -568,13 +565,6 @@ async def callbacks(update, context):
         if len(parts) == 3:
             await buy_product(q, context, parts[1], parts[2])
             return
-    if data == "topup_done":
-        amount = context.user_data.get("amount")
-        if context.user_data.get("state") != "confirm_amount" or not amount:
-            await q.answer("Amount session expired. Dobara try karein.", show_alert=True)
-            return
-        await create_topup_qr(q, context, int(amount))
-        return
     if data == "home":
         await q.answer()
         context.user_data.clear()
