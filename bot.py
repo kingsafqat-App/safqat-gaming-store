@@ -6,11 +6,16 @@ import secrets
 from io import BytesIO
 from urllib.parse import urlencode
 from contextlib import contextmanager
+from datetime import datetime
 
 import qrcode
 from dotenv import load_dotenv
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -22,789 +27,971 @@ from telegram.ext import (
 
 load_dotenv()
 
+# ================= CONFIG =================
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-UPI_ID = os.getenv("UPI_ID")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8536727781"))
+UPI_ID = os.getenv("UPI_ID", "")
 PAYEE_NAME = os.getenv("PAYEE_NAME", "Safqat Gaming Store")
 SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "")
 DB_PATH = os.getenv("DB_PATH", "store.db")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_urlsafe(32)
+WEBHOOK_PATH = "telegram"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_urlsafe(24)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-RECHARGE_AMOUNTS = [100, 200, 500]
+# ================= PRODUCTS =================
 
 PRODUCTS = {
     "software": {
-        "name": "Authorized Software License",
+        "name": "Software Plan",
         "plans": {
-            "1": ("1 Day", 29),
-            "7": ("7 Days", 149),
-            "30": ("30 Days", 300),
+            "1": {"label": "1 Day", "price": 29},
+            "7": {"label": "7 Days", "price": 149},
+            "30": {"label": "30 Days", "price": 300},
         },
     },
-    "digital": {
+    "service": {
         "name": "Digital Service",
         "plans": {
-            "1": ("1 Day", 30),
-            "7": ("7 Days", 100),
-            "30": ("30 Days", 250),
+            "1": {"label": "1 Day", "price": 30},
+            "7": {"label": "7 Days", "price": 100},
+            "30": {"label": "30 Days", "price": 250},
         },
     },
 }
 
+GOLD = "✦"
+MAIN_MENU = (
+    "✦ <b>SAFQAT GAMING STORE</b> ✦\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "Welcome! Premium Digital Store\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "Choose an option below 👇"
+)
 
-# DATABASE
+
+# ================= DATABASE =================
 
 @contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=30)
-    con.execute("PRAGMA foreign_keys = ON")
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
     try:
-        yield con
-        con.commit()
+        yield conn
+        conn.commit()
     except Exception:
-        con.rollback()
+        conn.rollback()
         raise
     finally:
-        con.close()
+        conn.close()
 
 
 def init_db():
-    with db() as con:
-        con.execute("""
+    folder = os.path.dirname(DB_PATH)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+
+    with db() as conn:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS wallets (
                 user_id INTEGER PRIMARY KEY,
-                balance INTEGER NOT NULL DEFAULT 0
+                balance REAL NOT NULL DEFAULT 0
             )
         """)
 
-        con.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS topups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                amount INTEGER NOT NULL,
+                amount REAL NOT NULL,
                 status TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL
             )
         """)
 
-        con.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS wallet_transactions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                amount INTEGER NOT NULL,
+                amount REAL NOT NULL,
                 transaction_type TEXT NOT NULL,
-                topup_id INTEGER UNIQUE,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                reference TEXT,
+                created_at TEXT NOT NULL
             )
         """)
 
-        con.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 product TEXT NOT NULL,
                 plan TEXT NOT NULL,
-                amount INTEGER NOT NULL,
+                amount REAL NOT NULL,
                 status TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL
             )
         """)
 
-
-# KEYBOARDS
-
-def main_menu():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💰 My Wallet", callback_data="wallet")],
-        [InlineKeyboardButton("➕ Add Money", callback_data="addmoney")],
-        [InlineKeyboardButton("🛒 Buy Products", callback_data="catalogue")],
-        [InlineKeyboardButton("📦 My Orders", callback_data="myorders")],
-        [InlineKeyboardButton("📞 Support", callback_data="support")],
-    ])
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transactions_user
+            ON wallet_transactions(user_id, id)
+        """)
 
 
-def home_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⬅️ Home", callback_data="home")]
-    ])
+def now():
+    return datetime.now().strftime("%d-%m-%Y %I:%M %p")
 
 
-# WALLET
+def ensure_wallet(conn, user_id):
+    conn.execute(
+        "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES (?, 0)",
+        (user_id,),
+    )
+
 
 def get_balance(user_id):
-    with db() as con:
-        row = con.execute(
+    with db() as conn:
+        ensure_wallet(conn, user_id)
+        row = conn.execute(
             "SELECT balance FROM wallets WHERE user_id=?",
-            (user_id,)
+            (user_id,),
         ).fetchone()
+        return float(row["balance"])
 
-    return row[0] if row else 0
 
+def credit_wallet(conn, user_id, amount, tx_type, reference=None):
+    ensure_wallet(conn, user_id)
+    conn.execute(
+        "UPDATE wallets SET balance = balance + ? WHERE user_id=?",
+        (amount, user_id),
+    )
+    conn.execute("""
+        INSERT INTO wallet_transactions
+        (user_id, amount, transaction_type, reference, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    """, (user_id, amount, tx_type, reference, now()))
+
+
+# ================= KEYBOARDS =================
+
+def main_keyboard(user_id):
+    rows = [
+        [
+            InlineKeyboardButton("💰 My Wallet", callback_data="wallet"),
+            InlineKeyboardButton("➕ Add Money", callback_data="addmoney"),
+        ],
+        [
+            InlineKeyboardButton("🛍 Buy Products", callback_data="products"),
+            InlineKeyboardButton("📦 My Orders", callback_data="orders"),
+        ],
+        [
+            InlineKeyboardButton("📜 Transaction History", callback_data="history"),
+            InlineKeyboardButton("☎️ Support", callback_data="support"),
+        ],
+    ]
+
+    if user_id == ADMIN_ID:
+        rows.append([
+            InlineKeyboardButton("⚙️ Admin Panel", callback_data="admin")
+        ])
+
+    return InlineKeyboardMarkup(rows)
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")]
+    ])
+
+
+# ================= START =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    with db() as conn:
+        ensure_wallet(conn, user.id)
 
-    with db() as con:
-        con.execute(
-            "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
-            (user.id,)
-        )
+    context.user_data.clear()
 
     await update.message.reply_text(
-        f"👑 Welcome to SAFQAT GAMING STORE, {user.first_name}!\n\n"
-        "💰 Add money to your wallet.\n"
-        "🛒 Buy products using your wallet balance.\n"
-        "📦 Track your orders anytime.",
-        reply_markup=main_menu()
+        MAIN_MENU,
+        reply_markup=main_keyboard(user.id),
+        parse_mode="HTML",
     )
 
 
-async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    balance = get_balance(user_id)
-
-    await update.message.reply_text(
-        f"💎 YOUR WALLET\n\nAvailable Balance: ₹{balance}",
-        reply_markup=main_menu()
+async def show_home(query, user_id):
+    await query.edit_message_text(
+        MAIN_MENU,
+        reply_markup=main_keyboard(user_id),
+        parse_mode="HTML",
     )
 
+
+# ================= WALLET =================
 
 async def show_wallet(query, user_id):
     balance = get_balance(user_id)
-
     await query.edit_message_text(
-        f"💎 YOUR WALLET\n\n"
-        f"Available Balance: ₹{balance}\n\n"
-        "Add money to purchase products.",
+        "✦ <b>MY WALLET</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"💰 Available Balance: <b>₹{balance:.2f}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Your wallet is ready.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Add Money", callback_data="addmoney")],
-            [InlineKeyboardButton("⬅️ Home", callback_data="home")]
-        ])
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")],
+        ]),
+        parse_mode="HTML",
     )
 
 
-# UPI PAYMENT
+# ================= ADD MONEY =================
 
-async def add_money_menu(query):
-    buttons = []
-
-    for amount in RECHARGE_AMOUNTS:
-        buttons.append([
-            InlineKeyboardButton(
-                f"₹{amount}",
-                callback_data=f"topup:{amount}"
-            )
-        ])
-
-    buttons.append([
-        InlineKeyboardButton("⬅️ Home", callback_data="home")
-    ])
-
-    await query.edit_message_text(
-        "➕ ADD MONEY TO WALLET\n\nChoose recharge amount:",
-        reply_markup=InlineKeyboardMarkup(buttons)
-    )
-
-
-def make_qr(amount, topup_id):
-    payment_url = "upi://pay?" + urlencode({
-        "pa": UPI_ID,
-        "pn": PAYEE_NAME,
-        "am": str(amount),
-        "cu": "INR",
-        "tn": f"SAFQAT TOPUP {topup_id}"
-    })
-
-    qr = qrcode.make(payment_url)
-    image = BytesIO()
-    image.name = "payment.png"
-    qr.save(image, format="PNG")
-    image.seek(0)
-
-    return image
-
-
-async def create_topup(query, user):
-    amount = int(query.data.split(":")[1])
-
-    if amount not in RECHARGE_AMOUNTS:
-        await query.answer("Invalid amount.", show_alert=True)
+async def start_add_money(query, context):
+    if not UPI_ID:
+        await query.edit_message_text(
+            "⚠️ UPI payment is not configured. Please contact support.",
+            reply_markup=back_keyboard(),
+        )
         return
 
-    with db() as con:
-        cur = con.execute(
-            "INSERT INTO topups(user_id, amount, status) VALUES(?, ?, ?)",
-            (user.id, amount, "pending_payment")
-        )
+    context.user_data["state"] = "enter_topup_amount"
+
+    await query.edit_message_text(
+        "✦ <b>ADD MONEY</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Enter the amount you want to add.\n\n"
+        "Example: <code>250</code>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Send amount in rupees.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data="home")]
+        ]),
+    )
+
+
+async def create_payment(update, context, amount):
+    user = update.effective_user
+
+    with db() as conn:
+        ensure_wallet(conn, user.id)
+        cur = conn.execute("""
+            INSERT INTO topups(user_id, amount, status, created_at)
+            VALUES (?, ?, 'awaiting_screenshot', ?)
+        """, (user.id, amount, now()))
         topup_id = cur.lastrowid
 
-    qr = make_qr(amount, topup_id)
+    note = f"SGS{topup_id}"
+    upi_url = "upi://pay?" + urlencode({
+        "pa": UPI_ID,
+        "pn": PAYEE_NAME,
+        "am": f"{amount:.2f}",
+        "cu": "INR",
+        "tn": note,
+    })
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "✅ I HAVE PAID",
-            callback_data=f"paid:{topup_id}"
-        )]
-    ])
+    qr = qrcode.make(upi_url)
+    bio = BytesIO()
+    bio.name = "payment_qr.png"
+    qr.save(bio, format="PNG")
+    bio.seek(0)
 
-    await query.message.reply_photo(
-        photo=qr,
+    context.user_data.clear()
+    context.user_data["pending_topup"] = topup_id
+
+    await update.message.reply_photo(
+        photo=bio,
         caption=(
-            f"💳 WALLET RECHARGE\n\n"
-            f"Recharge ID: #{topup_id}\n"
-            f"Amount: ₹{amount}\n"
-            f"UPI ID: {UPI_ID}\n\n"
-            "Pay the exact amount using this QR.\n"
-            "After payment, press I HAVE PAID."
+            "✦ <b>PAYMENT DETAILS</b> ✦\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"💰 Amount: <b>₹{amount:.2f}</b>\n"
+            f"🆔 Payment ID: <code>{note}</code>\n"
+            f"🏦 UPI ID: <code>{UPI_ID}</code>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "1. Scan the QR and complete payment.\n"
+            "2. Send your payment screenshot here.\n\n"
+            "⚠️ Wallet credit will happen only after admin verifies the payment."
         ),
-        reply_markup=keyboard
-    )
-
-    await query.edit_message_text(
-        f"✅ Recharge request #{topup_id} created.\n"
-        "Complete payment using the QR above."
-    )
-
-
-async def mark_paid(query, user_id):
-    topup_id = int(query.data.split(":")[1])
-
-    with db() as con:
-        cur = con.execute(
-            """
-            UPDATE topups
-            SET status='awaiting_screenshot'
-            WHERE id=? AND user_id=? AND status='pending_payment'
-            """,
-            (topup_id, user_id)
-        )
-
-        if cur.rowcount != 1:
-            await query.answer(
-                "This recharge is not available.",
-                show_alert=True
-            )
-            return
-
-    await query.answer("Payment screenshot requested.")
-
-    await query.edit_message_text(
-        f"📸 Recharge #{topup_id}\n\n"
-        "Now send your payment screenshot here.\n"
-        "Your wallet will be credited only after admin verifies payment."
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel Payment", callback_data="cancel_topup")]
+        ]),
     )
 
 
-# PAYMENT SCREENSHOT
+async def receive_payment_screenshot(update, context):
+    topup_id = context.user_data.get("pending_topup")
+    if not topup_id:
+        return
 
-async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    message = update.effective_message
 
-    with db() as con:
-        topup = con.execute(
-            """
-            SELECT id, amount FROM topups
-            WHERE user_id=? AND status='awaiting_screenshot'
-            ORDER BY id DESC LIMIT 1
-            """,
-            (user.id,)
+    with db() as conn:
+        topup = conn.execute(
+            "SELECT * FROM topups WHERE id=? AND user_id=?",
+            (topup_id, user.id),
         ).fetchone()
 
-        if not topup:
-            await message.reply_text(
-                "No recharge is waiting for a screenshot.\n"
-                "Please create a recharge first using /start."
+        if not topup or topup["status"] != "awaiting_screenshot":
+            context.user_data.pop("pending_topup", None)
+            await update.message.reply_text(
+                "This payment request is no longer active.",
+                reply_markup=main_keyboard(user.id),
             )
             return
 
-        topup_id, amount = topup
-
-        con.execute(
+        conn.execute(
             "UPDATE topups SET status='pending_admin_review' WHERE id=?",
-            (topup_id,)
+            (topup_id,),
         )
 
+    context.user_data.pop("pending_topup", None)
+
+    username = f"@{user.username}" if user.username else "No username"
     caption = (
-        "🔔 NEW WALLET RECHARGE\n\n"
-        f"Recharge ID: #{topup_id}\n"
-        f"Customer: {user.first_name}\n"
-        f"Username: @{user.username or 'Not set'}\n"
-        f"User ID: {user.id}\n"
-        f"Amount: ₹{amount}\n\n"
-        "⚠️ Check your FamPay transaction history before approval."
+        "✦ <b>NEW PAYMENT REQUEST</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Name: {user.full_name}\n"
+        f"🔖 Username: {username}\n"
+        f"🆔 User ID: <code>{user.id}</code>\n"
+        f"💰 Amount: <b>₹{topup['amount']:.2f}</b>\n"
+        f"🧾 Top-up ID: <code>#{topup_id}</code>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Verify the actual UPI transaction before approving."
     )
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(
-                "✅ APPROVE",
-                callback_data=f"approve:{topup_id}"
-            ),
-            InlineKeyboardButton(
-                "❌ REJECT",
-                callback_data=f"reject:{topup_id}"
-            )
+            InlineKeyboardButton("✅ APPROVE", callback_data=f"approve:{topup_id}"),
+            InlineKeyboardButton("❌ REJECT", callback_data=f"reject:{topup_id}"),
         ]
     ])
 
     try:
-        if message.photo:
+        if update.message.photo:
             await context.bot.send_photo(
                 chat_id=ADMIN_ID,
-                photo=message.photo[-1].file_id,
+                photo=update.message.photo[-1].file_id,
                 caption=caption,
-                reply_markup=keyboard
+                parse_mode="HTML",
+                reply_markup=keyboard,
             )
-        else:
+        elif update.message.document:
             await context.bot.send_document(
                 chat_id=ADMIN_ID,
-                document=message.document.file_id,
+                document=update.message.document.file_id,
                 caption=caption,
-                reply_markup=keyboard
+                parse_mode="HTML",
+                reply_markup=keyboard,
             )
-
-        await message.reply_text(
-            f"✅ Screenshot received for recharge #{topup_id}.\n"
-            "Please wait for admin verification."
-        )
-
     except Exception:
-        logger.exception("Admin notification failed")
+        logger.exception("Could not forward payment screenshot to admin")
+        await update.message.reply_text(
+            "Could not send your screenshot to admin. Please contact support."
+        )
+        return
 
-        with db() as con:
-            con.execute(
-                """
-                UPDATE topups
-                SET status='awaiting_screenshot'
-                WHERE id=? AND status='pending_admin_review'
-                """,
-                (topup_id,)
+    await update.message.reply_text(
+        "✅ Screenshot received!\n"
+        "Your payment is waiting for admin verification.\n"
+        "Wallet will be credited after approval.",
+        reply_markup=main_keyboard(user.id),
+    )
+
+
+# ================= PRODUCTS =================
+
+async def show_products(query):
+    rows = []
+    for key, product in PRODUCTS.items():
+        rows.append([
+            InlineKeyboardButton(
+                f"🛍 {product['name']}",
+                callback_data=f"product:{key}",
             )
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="home")])
 
-        await message.reply_text(
-            "Could not submit screenshot. Please try again."
+    await query.edit_message_text(
+        "✦ <b>BUY PRODUCTS</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Choose your product:",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode="HTML",
+    )
+
+
+async def show_product_plans(query, product_key):
+    product = PRODUCTS.get(product_key)
+    if not product:
+        await query.answer("Product not found.", show_alert=True)
+        return
+
+    rows = []
+    for days, plan in product["plans"].items():
+        rows.append([
+            InlineKeyboardButton(
+                f"{plan['label']} — ₹{plan['price']}",
+                callback_data=f"buy:{product_key}:{days}",
+            )
+        ])
+
+    rows.append([InlineKeyboardButton("⬅️ Products", callback_data="products")])
+
+    await query.edit_message_text(
+        f"✦ <b>{product['name']}</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Select your plan:",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode="HTML",
+    )
+
+
+async def buy_product(query, context, product_key, days):
+    user = query.from_user
+    product = PRODUCTS.get(product_key)
+
+    if not product or days not in product["plans"]:
+        await query.answer("Invalid product.", show_alert=True)
+        return
+
+    plan = product["plans"][days]
+    amount = float(plan["price"])
+    order_name = product["name"]
+    plan_name = plan["label"]
+
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_wallet(conn, user.id)
+
+        wallet = conn.execute(
+            "SELECT balance FROM wallets WHERE user_id=?",
+            (user.id,),
+        ).fetchone()
+
+        if float(wallet["balance"]) < amount:
+            balance = float(wallet["balance"])
+            await query.answer("Insufficient wallet balance.", show_alert=True)
+            await query.edit_message_text(
+                f"❌ Insufficient balance.\n\n"
+                f"Price: ₹{amount:.2f}\n"
+                f"Your balance: ₹{balance:.2f}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Add Money", callback_data="addmoney")],
+                    [InlineKeyboardButton("⬅️ Products", callback_data="products")],
+                ]),
+            )
+            return
+
+        conn.execute(
+            "UPDATE wallets SET balance=balance-? WHERE user_id=?",
+            (amount, user.id),
         )
 
+        cur = conn.execute("""
+            INSERT INTO orders
+            (user_id, username, product, plan, amount, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending_fulfillment', ?)
+        """, (
+            user.id,
+            user.username or "",
+            order_name,
+            plan_name,
+            amount,
+            now(),
+        ))
+        order_id = cur.lastrowid
 
-# ADMIN APPROVAL
+        conn.execute("""
+            INSERT INTO wallet_transactions
+            (user_id, amount, transaction_type, reference, created_at)
+            VALUES (?, ?, 'purchase', ?, ?)
+        """, (user.id, -amount, f"Order #{order_id}", now()))
 
-async def admin_decision(query, context):
+    await query.edit_message_text(
+        "✅ <b>ORDER PLACED</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🧾 Order ID: <code>#{order_id}</code>\n"
+        f"🛍 Product: {order_name}\n"
+        f"📅 Plan: {plan_name}\n"
+        f"💰 Amount: ₹{amount:.2f}\n"
+        "📌 Status: Pending fulfillment\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Your order has been recorded. Admin will process it.",
+        parse_mode="HTML",
+        reply_markup=back_keyboard(),
+    )
+
+    try:
+        await context.bot.send_message(
+            ADMIN_ID,
+            "🛍 <b>NEW ORDER</b>\n"
+            f"Order: #{order_id}\n"
+            f"User ID: <code>{user.id}</code>\n"
+            f"Product: {order_name}\n"
+            f"Plan: {plan_name}\n"
+            f"Amount: ₹{amount:.2f}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.exception("Could not notify admin about order")
+
+
+# ================= ORDERS / HISTORY =================
+
+async def show_orders(query, user_id):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT * FROM orders WHERE user_id=?
+            ORDER BY id DESC LIMIT 10
+        """, (user_id,)).fetchall()
+
+    if not rows:
+        message = "📦 <b>MY ORDERS</b>\n\nNo orders found."
+    else:
+        lines = ["📦 <b>MY ORDERS</b>", "━━━━━━━━━━━━━━━━━━"]
+        for row in rows:
+            lines.append(
+                f"🧾 #{row['id']} — {row['product']}\n"
+                f"📅 {row['plan']} | ₹{row['amount']:.2f}\n"
+                f"📌 {row['status']}"
+            )
+        message = "\n\n".join(lines)
+
+    await query.edit_message_text(
+        message,
+        parse_mode="HTML",
+        reply_markup=back_keyboard(),
+    )
+
+
+async def show_history(query, user_id):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT * FROM wallet_transactions
+            WHERE user_id=?
+            ORDER BY id DESC LIMIT 15
+        """, (user_id,)).fetchall()
+
+    if not rows:
+        message = "📜 <b>TRANSACTION HISTORY</b>\n\nNo transactions yet."
+    else:
+        lines = ["📜 <b>TRANSACTION HISTORY</b>", "━━━━━━━━━━━━━━━━━━"]
+        for row in rows:
+            sign = "+" if row["amount"] > 0 else ""
+            lines.append(
+                f"• {row['transaction_type'].replace('_', ' ').title()}\n"
+                f"  Amount: {sign}₹{row['amount']:.2f}\n"
+                f"  Date: {row['created_at']}"
+            )
+        message = "\n\n".join(lines)
+
+    await query.edit_message_text(
+        message,
+        parse_mode="HTML",
+        reply_markup=back_keyboard(),
+    )
+
+
+# ================= ADMIN PANEL =================
+
+async def show_admin(query):
     if query.from_user.id != ADMIN_ID:
         await query.answer("Not authorized.", show_alert=True)
         return
 
-    action, topup_text = query.data.split(":")
-    topup_id = int(topup_text)
-
-    if action not in ("approve", "reject"):
-        await query.answer("Invalid action.", show_alert=True)
-        return
-
-    amount = None
-    user_id = None
-    new_balance = None
-    already_processed = False
-
-    with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-
-        topup = con.execute(
-            """
-            SELECT user_id, amount, status
-            FROM topups WHERE id=?
-            """,
-            (topup_id,)
-        ).fetchone()
-
-        if not topup or topup[2] != "pending_admin_review":
-            already_processed = True
-        else:
-            user_id, amount, status = topup
-
-            if action == "approve":
-                con.execute(
-                    "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
-                    (user_id,)
-                )
-
-                cur = con.execute(
-                    """
-                    INSERT OR IGNORE INTO wallet_transactions
-                    (user_id, amount, transaction_type, topup_id)
-                    VALUES(?, ?, 'recharge', ?)
-                    """,
-                    (user_id, amount, topup_id)
-                )
-
-                if cur.rowcount == 1:
-                    con.execute(
-                        "UPDATE wallets SET balance=balance+? WHERE user_id=?",
-                        (amount, user_id)
-                    )
-
-                    con.execute(
-                        "UPDATE topups SET status='approved' WHERE id=?",
-                        (topup_id,)
-                    )
-
-                    new_balance = con.execute(
-                        "SELECT balance FROM wallets WHERE user_id=?",
-                        (user_id,)
-                    ).fetchone()[0]
-                else:
-                    already_processed = True
-
-            else:
-                con.execute(
-                    "UPDATE topups SET status='rejected' WHERE id=?",
-                    (topup_id,)
-                )
-
-    if already_processed:
-        await query.answer(
-            "Already processed or invalid request.",
-            show_alert=True
-        )
-        return
-
-    await query.answer("Decision saved.")
-
-    if action == "approve":
-        try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=(
-                    f"🎉 Recharge #{topup_id} approved!\n\n"
-                    f"Added: ₹{amount}\n"
-                    f"Wallet Balance: ₹{new_balance}"
-                )
-            )
-        except Exception:
-            logger.exception("Could not notify customer")
-
-        result = f"✅ Recharge #{topup_id} APPROVED.\n₹{amount} added."
-
-    else:
-        try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=(
-                    f"❌ Recharge #{topup_id} was rejected.\n"
-                    "Please contact support if you believe this is a mistake."
-                )
-            )
-        except Exception:
-            logger.exception("Could not notify customer")
-
-        result = f"❌ Recharge #{topup_id} REJECTED."
-
-    try:
-        await query.edit_message_caption(
-            caption=(query.message.caption or "") + "\n\n" + result,
-            reply_markup=None
-        )
-    except Exception:
-        logger.exception("Could not update admin message")
-
-
-# PRODUCTS
-
-async def show_catalogue(query):
-    keyboard = [
-        [InlineKeyboardButton("💻 Software License", callback_data="product:software")],
-        [InlineKeyboardButton("🎮 Digital Service", callback_data="product:digital")],
-        [InlineKeyboardButton("⬅️ Home", callback_data="home")]
-    ]
-
     await query.edit_message_text(
-        "🛒 Choose a product:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "✦ <b>ADMIN PANEL</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Select an admin option:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Admin Add Money", callback_data="admin_add")],
+            [InlineKeyboardButton("📊 Store Statistics", callback_data="admin_stats")],
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="home")],
+        ]),
     )
 
 
-async def show_product(query, key):
-    if key not in PRODUCTS:
-        await query.answer("Product not found.", show_alert=True)
+async def admin_stats(query):
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("Not authorized.", show_alert=True)
         return
 
-    product = PRODUCTS[key]
-    keyboard = []
-
-    for plan_id, (name, price) in product["plans"].items():
-        keyboard.append([
-            InlineKeyboardButton(
-                f"{name} — ₹{price}",
-                callback_data=f"buy:{key}:{plan_id}"
-            )
-        ])
-
-    keyboard.append([
-        InlineKeyboardButton("⬅️ Back", callback_data="catalogue")
-    ])
+    with db() as conn:
+        users = conn.execute("SELECT COUNT(*) AS n FROM wallets").fetchone()["n"]
+        topups = conn.execute(
+            "SELECT COUNT(*) AS n FROM topups"
+        ).fetchone()["n"]
+        orders = conn.execute(
+            "SELECT COUNT(*) AS n FROM orders"
+        ).fetchone()["n"]
+        pending = conn.execute("""
+            SELECT COUNT(*) AS n FROM topups
+            WHERE status='pending_admin_review'
+        """).fetchone()["n"]
+        sales = conn.execute("""
+            SELECT COALESCE(SUM(amount), 0) AS total
+            FROM orders
+        """).fetchone()["total"]
 
     await query.edit_message_text(
-        f"{product['name']}\n\nChoose your plan:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "📊 <b>STORE STATISTICS</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Wallet users: {users}\n"
+        f"💳 Total top-up requests: {topups}\n"
+        f"⏳ Pending payment reviews: {pending}\n"
+        f"📦 Total orders: {orders}\n"
+        f"💰 Order value: ₹{float(sales):.2f}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("⬅️ Admin Panel", callback_data="admin")]
+        ]),
     )
 
 
-async def buy_with_wallet(query, user):
-    _, key, plan_id = query.data.split(":")
-
-    if key not in PRODUCTS or plan_id not in PRODUCTS[key]["plans"]:
-        await query.answer("Invalid product.", show_alert=True)
+async def start_admin_add(query, context):
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("Not authorized.", show_alert=True)
         return
 
-    product = PRODUCTS[key]
-    plan, price = product["plans"][plan_id]
+    context.user_data["state"] = "admin_enter_user_id"
+    await query.edit_message_text(
+        "✦ <b>ADMIN ADD MONEY</b> ✦\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Send the customer's Telegram User ID.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data="admin")]
+        ]),
+    )
 
-    with db() as con:
-        con.execute("BEGIN IMMEDIATE")
 
-        con.execute(
-            "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
-            (user.id,)
-        )
+# ================= TEXT INPUT =================
 
-        balance = con.execute(
-            "SELECT balance FROM wallets WHERE user_id=?",
-            (user.id,)
-        ).fetchone()[0]
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("state")
+    user = update.effective_user
+    text = update.message.text.strip()
 
-        if balance < price:
-            await query.answer(
-                "Insufficient wallet balance.",
-                show_alert=True
+    if state == "enter_topup_amount":
+        try:
+            amount = int(text)
+            if amount < 1 or amount > 1000000:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Enter a valid amount between ₹1 and ₹10,00,000."
             )
             return
 
-        con.execute(
-            "UPDATE wallets SET balance=balance-? WHERE user_id=?",
-            (price, user.id)
+        await create_payment(update, context, amount)
+        return
+
+    if state == "admin_enter_user_id":
+        if user.id != ADMIN_ID:
+            return
+        try:
+            target_id = int(text)
+            if target_id <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Enter a valid Telegram User ID.")
+            return
+
+        context.user_data["admin_target_id"] = target_id
+        context.user_data["state"] = "admin_enter_amount"
+        await update.message.reply_text(
+            f"Customer ID: {target_id}\n"
+            "Now send the amount to credit (in rupees)."
         )
+        return
 
-        cur = con.execute(
-            """
-            INSERT INTO orders
-            (user_id, username, product, plan, amount, status)
-            VALUES(?, ?, ?, ?, ?, 'paid')
-            """,
-            (user.id, user.username or "", product["name"], plan, price)
-        )
+    if state == "admin_enter_amount":
+        if user.id != ADMIN_ID:
+            return
+        try:
+            amount = int(text)
+            if amount < 1 or amount > 1000000:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Enter a valid amount between ₹1 and ₹10,00,000."
+            )
+            return
 
-        order_id = cur.lastrowid
+        target_id = context.user_data.get("admin_target_id")
+        if not target_id:
+            context.user_data.clear()
+            await update.message.reply_text("Request expired. Start again.")
+            return
 
-        con.execute(
-            """
-            INSERT INTO wallet_transactions
-            (user_id, amount, transaction_type)
-            VALUES(?, ?, 'purchase')
-            """,
-            (user.id, -price)
-        )
-
-        new_balance = balance - price
-
-    await query.answer("Purchase successful!")
-
-    await query.edit_message_text(
-        f"🎉 ORDER SUCCESSFUL!\n\n"
-        f"Order: #{order_id}\n"
-        f"Product: {product['name']}\n"
-        f"Plan: {plan}\n"
-        f"Paid: ₹{price}\n"
-        f"Remaining Balance: ₹{new_balance}\n\n"
-        "Thank you for shopping!"
-    )
-
-
-# ORDER HISTORY
-
-async def show_orders(query, user_id):
-    with db() as con:
-        rows = con.execute(
-            """
-            SELECT id, product, plan, amount, status, created_at
-            FROM orders WHERE user_id=?
-            ORDER BY id DESC LIMIT 10
-            """,
-            (user_id,)
-        ).fetchall()
-
-    if not rows:
-        text = "You have no orders yet."
-    else:
-        text = "📦 YOUR ORDERS\n\n"
-
-        for row in rows:
-            text += (
-                f"Order #{row[0]}\n"
-                f"{row[1]} — {row[2]}\n"
-                f"₹{row[3]} | {row[4]}\n"
-                f"{row[5]}\n\n"
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            credit_wallet(
+                conn,
+                target_id,
+                amount,
+                "admin_credit",
+                f"Admin credit by {ADMIN_ID}",
             )
 
-    await query.edit_message_text(
-        text,
-        reply_markup=home_keyboard()
-    )
+        context.user_data.clear()
 
-
-async def myorders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    with db() as con:
-        rows = con.execute(
-            """
-            SELECT id, product, plan, amount, status
-            FROM orders WHERE user_id=?
-            ORDER BY id DESC LIMIT 10
-            """,
-            (user_id,)
-        ).fetchall()
-
-    if not rows:
-        await update.message.reply_text("You have no orders yet.")
-        return
-
-    text = "📦 YOUR ORDERS\n\n"
-
-    for row in rows:
-        text += (
-            f"#{row[0]} | {row[1]} | {row[2]} | "
-            f"₹{row[3]} | {row[4]}\n"
+        await update.message.reply_text(
+            f"✅ Added ₹{amount} to user {target_id}'s wallet.",
+            reply_markup=main_keyboard(user.id),
         )
 
-    await update.message.reply_text(text)
-
-
-# ADMIN STATS
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+        try:
+            await context.bot.send_message(
+                target_id,
+                "✦ <b>WALLET CREDITED</b> ✦\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"💰 Amount added: ₹{amount}\n"
+                f"💳 New balance: ₹{get_balance(target_id):.2f}\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Added by store admin.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            await update.message.reply_text(
+                "⚠️ Wallet credited, but customer notification could not be sent. "
+                "The customer may need to start the bot first."
+            )
         return
-
-    with db() as con:
-        total = con.execute(
-            "SELECT COUNT(*) FROM orders"
-        ).fetchone()[0]
-
-        approved = con.execute(
-            "SELECT COUNT(*) FROM topups WHERE status='approved'"
-        ).fetchone()[0]
-
-        pending = con.execute(
-            "SELECT COUNT(*) FROM topups WHERE status='pending_admin_review'"
-        ).fetchone()[0]
 
     await update.message.reply_text(
-        f"📊 STORE STATS\n\n"
-        f"Orders: {total}\n"
-        f"Approved Recharges: {approved}\n"
-        f"Pending Recharges: {pending}"
+        "Please use the menu buttons.",
+        reply_markup=main_keyboard(user.id),
     )
 
 
-# CALLBACK BUTTONS
+# ================= PAYMENT APPROVAL =================
 
-async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_admin_decision(query, context, action, topup_id):
+    if query.from_user.id != ADMIN_ID:
+        await query.answer("Not authorized.", show_alert=True)
+        return
+
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        topup = conn.execute(
+            "SELECT * FROM topups WHERE id=?",
+            (topup_id,),
+        ).fetchone()
+
+        if not topup or topup["status"] != "pending_admin_review":
+            await query.answer("Already processed or not found.", show_alert=True)
+            return
+
+        if action == "approve":
+            conn.execute(
+                "UPDATE topups SET status='approved' WHERE id=?",
+                (topup_id,),
+            )
+            credit_wallet(
+                conn,
+                topup["user_id"],
+                float(topup["amount"]),
+                "topup",
+                f"Top-up #{topup_id}",
+            )
+        else:
+            conn.execute(
+                "UPDATE topups SET status='rejected' WHERE id=?",
+                (topup_id,),
+            )
+
+    if action == "approve":
+        new_balance = get_balance(topup["user_id"])
+        result_text = (
+            f"✅ Payment #{topup_id} APPROVED\n"
+            f"Amount: ₹{topup['amount']:.2f}"
+        )
+        customer_text = (
+            "✅ <b>PAYMENT APPROVED</b>\n"
+            f"₹{topup['amount']:.2f} added to your wallet.\n"
+            f"New balance: ₹{new_balance:.2f}"
+        )
+    else:
+        result_text = (
+            f"❌ Payment #{topup_id} REJECTED\n"
+            f"Amount: ₹{topup['amount']:.2f}"
+        )
+        customer_text = (
+            "❌ <b>PAYMENT REJECTED</b>\n"
+            "Your wallet has not been credited. Please contact support if you believe this is a mistake."
+        )
+
+    await query.edit_message_caption(
+        caption=result_text,
+        reply_markup=None,
+    )
+    await query.answer("Payment processed.")
+
+    try:
+        await context.bot.send_message(
+            topup["user_id"],
+            customer_text,
+            parse_mode="HTML",
+            reply_markup=main_keyboard(topup["user_id"]),
+        )
+    except Exception:
+        logger.exception("Could not notify customer about payment decision")
+
+
+# ================= SUPPORT =================
+
+async def show_support(query):
+    message = "☎️ <b>SUPPORT</b>\n━━━━━━━━━━━━━━━━━━\n"
+    if SUPPORT_PHONE:
+        message += f"Contact: {SUPPORT_PHONE}\n"
+    message += "Please contact the store admin for help."
+
+    await query.edit_message_text(
+        message,
+        parse_mode="HTML",
+        reply_markup=back_keyboard(),
+    )
+
+
+# ================= CALLBACK ROUTER =================
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    data = query.data
-    user = query.from_user
-
-    if data.startswith(("approve:", "reject:")):
-        await admin_decision(query, context)
-        return
-
-    if data.startswith("paid:"):
-        await mark_paid(query, user.id)
-        return
-
     await query.answer()
+    data = query.data
+    user_id = query.from_user.id
 
     if data == "home":
-        await query.edit_message_text(
-            "👑 SAFQAT GAMING STORE",
-            reply_markup=main_menu()
-        )
+        context.user_data.clear()
+        await show_home(query, user_id)
 
     elif data == "wallet":
-        await show_wallet(query, user.id)
+        await show_wallet(query, user_id)
 
     elif data == "addmoney":
-        await add_money_menu(query)
+        await start_add_money(query, context)
 
-    elif data.startswith("topup:"):
-        await create_topup(query, user)
+    elif data == "cancel_topup":
+        topup_id = context.user_data.get("pending_topup")
+        if topup_id:
+            with db() as conn:
+                conn.execute("""
+                    UPDATE topups SET status='cancelled'
+                    WHERE id=? AND user_id=? AND status='awaiting_screenshot'
+                """, (topup_id, user_id))
+        context.user_data.clear()
+        await show_home(query, user_id)
 
-    elif data == "catalogue":
-        await show_catalogue(query)
+    elif data == "products":
+        await show_products(query)
 
     elif data.startswith("product:"):
-        await show_product(query, data.split(":")[1])
+        await show_product_plans(query, data.split(":")[1])
 
     elif data.startswith("buy:"):
-        await buy_with_wallet(query, user)
+        _, product_key, days = data.split(":")
+        await buy_product(query, context, product_key, days)
 
-    elif data == "myorders":
-        await show_orders(query, user.id)
+    elif data == "orders":
+        await show_orders(query, user_id)
+
+    elif data == "history":
+        await show_history(query, user_id)
 
     elif data == "support":
-        await query.edit_message_text(
-            f"📞 Support: {SUPPORT_PHONE or 'Contact store support'}",
-            reply_markup=home_keyboard()
-        )
+        await show_support(query)
+
+    elif data == "admin":
+        await show_admin(query)
+
+    elif data == "admin_add":
+        await start_admin_add(query, context)
+
+    elif data == "admin_stats":
+        await admin_stats(query)
+
+    elif data.startswith("approve:") or data.startswith("reject:"):
+        action, topup_id = data.split(":")
+        await handle_admin_decision(query, context, action, int(topup_id))
 
 
-# MAIN WEBHOOK SERVER
+# ================= COMMANDS =================
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Not authorized.")
+        return
+
+    await update.message.reply_text(
+        "✦ ADMIN PANEL ✦",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Admin Add Money", callback_data="admin_add")],
+            [InlineKeyboardButton("📊 Statistics", callback_data="admin_stats")],
+        ]),
+    )
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text(
+        "Cancelled.",
+        reply_markup=main_keyboard(update.effective_user.id),
+    )
+
+
+# ================= MAIN =================
 
 def main():
-    if not BOT_TOKEN or not UPI_ID or ADMIN_ID == 0:
-        raise RuntimeError(
-            "Set BOT_TOKEN, ADMIN_ID and UPI_ID in hosting environment."
-        )
-
-    if not RENDER_URL:
-        raise RuntimeError(
-            "RENDER_EXTERNAL_URL is missing. Deploy this on Render Web Service."
-        )
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is missing in environment variables.")
 
     init_db()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("balance", balance_command))
-    app.add_handler(CommandHandler("myorders", myorders_command))
-    app.add_handler(CommandHandler("stats", stats))
-    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("cancel", cancel_command))
+
+    app.add_handler(CallbackQueryHandler(callbacks))
 
     app.add_handler(
         MessageHandler(
             filters.PHOTO | filters.Document.IMAGE,
-            receive_screenshot
+            receive_payment_screenshot,
         )
     )
 
-    logger.info("SAFQAT GAMING STORE webhook starting.")
-
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=int(os.getenv("PORT", "10000")),
-        url_path="telegram",
-        webhook_url=f"{RENDER_URL}/telegram",
-        secret_token=WEBHOOK_SECRET,
-        drop_pending_updates=True
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
+
+    logger.info("SAFQAT GAMING STORE bot started.")
+
+    if RENDER_URL:
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=int(os.getenv("PORT", "10000")),
+            url_path=WEBHOOK_PATH,
+            webhook_url=f"{RENDER_URL}/{WEBHOOK_PATH}",
+            secret_token=WEBHOOK_SECRET,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    else:
+        app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
