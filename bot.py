@@ -2,15 +2,21 @@
 import os
 import logging
 import sqlite3
+import secrets
 from io import BytesIO
 from urllib.parse import urlencode
 
 import qrcode
 from dotenv import load_dotenv
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    ApplicationBuilder, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
 )
 
 load_dotenv()
@@ -21,6 +27,8 @@ UPI_ID = os.getenv("UPI_ID")
 PAYEE_NAME = os.getenv("PAYEE_NAME", "Safqat Gaming Store")
 SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "")
 DB_PATH = os.getenv("DB_PATH", "store.db")
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_urlsafe(32)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -46,6 +54,8 @@ PRODUCTS = {
     },
 }
 
+
+# DATABASE
 
 def connect_db():
     con = sqlite3.connect(DB_PATH, timeout=30)
@@ -97,6 +107,8 @@ def init_db():
         """)
 
 
+# KEYBOARDS
+
 def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("💰 My Wallet", callback_data="wallet")],
@@ -107,12 +119,21 @@ def main_menu():
     ])
 
 
+def home_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Home", callback_data="home")]
+    ])
+
+
+# WALLET
+
 def get_balance(user_id):
     with connect_db() as con:
         row = con.execute(
             "SELECT balance FROM wallets WHERE user_id=?",
             (user_id,)
         ).fetchone()
+
     return row[0] if row else 0
 
 
@@ -147,6 +168,8 @@ async def show_wallet(query, user_id):
         ])
     )
 
+
+# UPI PAYMENT
 
 async def add_money_menu(query):
     buttons = []
@@ -183,6 +206,7 @@ def make_qr(amount, topup_id):
     image.name = "payment.png"
     qr.save(image, format="PNG")
     image.seek(0)
+
     return image
 
 
@@ -254,6 +278,8 @@ async def mark_paid(query, user_id):
         "Your wallet will be credited only after admin verifies payment."
     )
 
+
+# PAYMENT SCREENSHOT
 
 async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -332,7 +358,11 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         with connect_db() as con:
             con.execute(
-                "UPDATE topups SET status='awaiting_screenshot' WHERE id=?",
+                """
+                UPDATE topups
+                SET status='awaiting_screenshot'
+                WHERE id=? AND status='pending_admin_review'
+                """,
                 (topup_id,)
             )
 
@@ -341,6 +371,8 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
 
 
+# ADMIN APPROVAL
+
 async def admin_decision(query, context):
     if query.from_user.id != ADMIN_ID:
         await query.answer("Not authorized.", show_alert=True)
@@ -348,6 +380,10 @@ async def admin_decision(query, context):
 
     action, topup_text = query.data.split(":")
     topup_id = int(topup_text)
+
+    if action not in ("approve", "reject"):
+        await query.answer("Invalid action.", show_alert=True)
+        return
 
     with connect_db() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -375,18 +411,26 @@ async def admin_decision(query, context):
                 (user_id,)
             )
 
-            con.execute(
-                "UPDATE wallets SET balance=balance+? WHERE user_id=?",
-                (amount, user_id)
-            )
-
-            con.execute(
+            # Unique topup_id prevents duplicate credit.
+            cur = con.execute(
                 """
-                INSERT INTO wallet_transactions
+                INSERT OR IGNORE INTO wallet_transactions
                 (user_id, amount, transaction_type, topup_id)
                 VALUES(?, ?, 'recharge', ?)
                 """,
                 (user_id, amount, topup_id)
+            )
+
+            if cur.rowcount != 1:
+                await query.answer(
+                    "This recharge was already credited.",
+                    show_alert=True
+                )
+                return
+
+            con.execute(
+                "UPDATE wallets SET balance=balance+? WHERE user_id=?",
+                (amount, user_id)
             )
 
             con.execute(
@@ -409,23 +453,32 @@ async def admin_decision(query, context):
     await query.answer("Decision saved.")
 
     if action == "approve":
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"🎉 Recharge #{topup_id} approved!\n\n"
-                f"Added: ₹{amount}\n"
-                f"Wallet Balance: ₹{new_balance}"
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    f"🎉 Recharge #{topup_id} approved!\n\n"
+                    f"Added: ₹{amount}\n"
+                    f"Wallet Balance: ₹{new_balance}"
+                )
             )
-        )
+        except Exception:
+            logger.exception("Could not notify customer")
+
         result = f"✅ Recharge #{topup_id} APPROVED.\n₹{amount} added."
+
     else:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"❌ Recharge #{topup_id} was rejected.\n"
-                "Please contact support if you believe this is a mistake."
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    f"❌ Recharge #{topup_id} was rejected.\n"
+                    "Please contact support if you believe this is a mistake."
+                )
             )
-        )
+        except Exception:
+            logger.exception("Could not notify customer")
+
         result = f"❌ Recharge #{topup_id} REJECTED."
 
     await query.edit_message_caption(
@@ -433,6 +486,8 @@ async def admin_decision(query, context):
         reply_markup=None
     )
 
+
+# PRODUCTS
 
 async def show_catalogue(query):
     keyboard = [
@@ -448,6 +503,10 @@ async def show_catalogue(query):
 
 
 async def show_product(query, key):
+    if key not in PRODUCTS:
+        await query.answer("Product not found.", show_alert=True)
+        return
+
     product = PRODUCTS[key]
     keyboard = []
 
@@ -471,6 +530,11 @@ async def show_product(query, key):
 
 async def buy_with_wallet(query, user):
     _, key, plan_id = query.data.split(":")
+
+    if key not in PRODUCTS or plan_id not in PRODUCTS[key]["plans"]:
+        await query.answer("Invalid product.", show_alert=True)
+        return
+
     product = PRODUCTS[key]
     plan, price = product["plans"][plan_id]
 
@@ -488,7 +552,10 @@ async def buy_with_wallet(query, user):
         ).fetchone()[0]
 
         if balance < price:
-            await query.answer("Insufficient wallet balance.", show_alert=True)
+            await query.answer(
+                "Insufficient wallet balance.",
+                show_alert=True
+            )
             return
 
         con.execute(
@@ -531,6 +598,8 @@ async def buy_with_wallet(query, user):
     )
 
 
+# ORDER HISTORY
+
 async def show_orders(query, user_id):
     with connect_db() as con:
         rows = con.execute(
@@ -546,6 +615,7 @@ async def show_orders(query, user_id):
         text = "You have no orders yet."
     else:
         text = "📦 YOUR ORDERS\n\n"
+
         for row in rows:
             text += (
                 f"Order #{row[0]}\n"
@@ -556,11 +626,66 @@ async def show_orders(query, user_id):
 
     await query.edit_message_text(
         text,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("⬅️ Home", callback_data="home")]
-        ])
+        reply_markup=home_keyboard()
     )
 
+
+async def myorders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    with connect_db() as con:
+        rows = con.execute(
+            """
+            SELECT id, product, plan, amount, status
+            FROM orders WHERE user_id=?
+            ORDER BY id DESC LIMIT 10
+            """,
+            (user_id,)
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text("You have no orders yet.")
+        return
+
+    text = "📦 YOUR ORDERS\n\n"
+
+    for row in rows:
+        text += (
+            f"#{row[0]} | {row[1]} | {row[2]} | "
+            f"₹{row[3]} | {row[4]}\n"
+        )
+
+    await update.message.reply_text(text)
+
+
+# ADMIN STATS
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    with connect_db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) FROM orders"
+        ).fetchone()[0]
+
+        approved = con.execute(
+            "SELECT COUNT(*) FROM topups WHERE status='approved'"
+        ).fetchone()[0]
+
+        pending = con.execute(
+            "SELECT COUNT(*) FROM topups WHERE status='pending_admin_review'"
+        ).fetchone()[0]
+
+    await update.message.reply_text(
+        f"📊 STORE STATS\n\n"
+        f"Orders: {total}\n"
+        f"Approved Recharges: {approved}\n"
+        f"Pending Recharges: {pending}"
+    )
+
+
+# CALLBACK BUTTONS
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -582,83 +707,46 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "👑 SAFQAT GAMING STORE",
             reply_markup=main_menu()
         )
+
     elif data == "wallet":
         await show_wallet(query, user.id)
+
     elif data == "addmoney":
         await add_money_menu(query)
+
     elif data.startswith("topup:"):
         await create_topup(query, user)
+
     elif data == "catalogue":
         await show_catalogue(query)
+
     elif data.startswith("product:"):
         await show_product(query, data.split(":")[1])
+
     elif data.startswith("buy:"):
         await buy_with_wallet(query, user)
+
     elif data == "myorders":
         await show_orders(query, user.id)
+
     elif data == "support":
         await query.edit_message_text(
             f"📞 Support: {SUPPORT_PHONE or 'Contact store support'}",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ Home", callback_data="home")]
-            ])
+            reply_markup=home_keyboard()
         )
 
 
-async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    balance = get_balance(update.effective_user.id)
-    await update.message.reply_text(f"💰 Your wallet balance: ₹{balance}")
-
-
-async def myorders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    with connect_db() as con:
-        rows = con.execute(
-            """
-            SELECT id, product, plan, amount, status
-            FROM orders WHERE user_id=?
-            ORDER BY id DESC LIMIT 10
-            """,
-            (user_id,)
-        ).fetchall()
-
-    if not rows:
-        await update.message.reply_text("You have no orders yet.")
-        return
-
-    text = "📦 YOUR ORDERS\n\n"
-    for row in rows:
-        text += f"#{row[0]} | {row[1]} | {row[2]} | ₹{row[3]} | {row[4]}\n"
-
-    await update.message.reply_text(text)
-
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-
-    with connect_db() as con:
-        total = con.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-        approved = con.execute(
-            "SELECT COUNT(*) FROM topups WHERE status='approved'"
-        ).fetchone()[0]
-        pending = con.execute(
-            "SELECT COUNT(*) FROM topups WHERE status='pending_admin_review'"
-        ).fetchone()[0]
-
-    await update.message.reply_text(
-        f"📊 STORE STATS\n\n"
-        f"Orders: {total}\n"
-        f"Approved Recharges: {approved}\n"
-        f"Pending Recharges: {pending}"
-    )
-
+# MAIN WEBHOOK SERVER
 
 def main():
     if not BOT_TOKEN or not UPI_ID or ADMIN_ID == 0:
         raise RuntimeError(
             "Set BOT_TOKEN, ADMIN_ID and UPI_ID in hosting environment."
+        )
+
+    if not RENDER_URL:
+        raise RuntimeError(
+            "RENDER_EXTERNAL_URL is missing. Deploy this on Render Web Service."
         )
 
     init_db()
@@ -669,7 +757,6 @@ def main():
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("myorders", myorders_command))
     app.add_handler(CommandHandler("stats", stats))
-
     app.add_handler(CallbackQueryHandler(buttons))
 
     app.add_handler(
@@ -679,8 +766,16 @@ def main():
         )
     )
 
-    logger.info("SAFQAT GAMING STORE started.")
-    app.run_polling()
+    logger.info("SAFQAT GAMING STORE webhook starting.")
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=int(os.getenv("PORT", "10000")),
+        url_path="telegram",
+        webhook_url=f"{RENDER_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
+        drop_pending_updates=True
+    )
 
 
 if __name__ == "__main__":
