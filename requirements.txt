@@ -1,4 +1,3 @@
-
 python-telegram-bot[webhooks]==21.10
 qrcode[pil]
 python-dotenv
