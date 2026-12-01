@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#080808">
+<title>SAFQAT GAMING STORE</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand-mark">SG</div>
+    <div><div class="brand">SAFQAT <span>GAMING</span></div><small>PREMIUM DIGITAL STORE</small></div>
+    <div class="avatar" id="avatar">S</div>
+  </header>
+
+  <main id="screen" class="screen">
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow">WELCOME PLAYER</div>
+        <h1>LEVEL UP<br><span>YOUR GAME.</span></h1>
+        <p>Premium tools. Instant delivery. One store.</p>
+        <button class="gold-btn" data-page="products">EXPLORE STORE <b>↗</b></button>
+      </div>
+      <div class="hero-dragon" aria-hidden="true">
+        <div class="dragon-aura"></div>
+        <div class="dragon">🐉</div>
+        <div class="flame">🔥</div>
+      </div>
+    </section>
+
+    <section class="balance-card">
+      <div><small>YOUR WALLET</small><h2 id="balance">₹0.00</h2><span class="muted">Available balance</span></div>
+      <button class="round-plus" data-page="wallet">＋</button>
+    </section>
+
+    <div class="section-head"><div><small>QUICK ACCESS</small><h2>Choose your move</h2></div><span class="live-dot">● LIVE</span></div>
+    <section class="tiles">
+      <button class="tile" data-page="wallet"><span class="tile-icon">◈</span><b>My Wallet</b><small>Balance & top-up</small></button>
+      <button class="tile" data-page="addmoney"><span class="tile-icon">＋</span><b>Add Money</b><small>UPI payment</small></button>
+      <button class="tile" data-page="products"><span class="tile-icon">⚔</span><b>Buy Products</b><small>Browse plans</small></button>
+      <button class="tile" data-page="orders"><span class="tile-icon">▣</span><b>My Orders</b><small>Order details</small></button>
+      <button class="tile" data-page="history"><span class="tile-icon">↻</span><b>Transactions</b><small>Payment history</small></button>
+      <button class="tile" data-page="support"><span class="tile-icon">✆</span><b>Support</b><small>Get help</small></button>
+    </section>
+    <div class="notice">🛡️ <span>Secure store experience · Black & Gold edition</span></div>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="active" data-page="home"><span>⌂</span>Home</button>
+    <button data-page="products"><span>⚔</span>Store</button>
+    <button data-page="wallet"><span>◈</span>Wallet</button>
+    <button data-page="orders"><span>▣</span>Orders</button>
+  </nav>
+</div>
+
+<div id="dragon-transition" class="dragon-transition" aria-hidden="true">
+  <div class="transition-glow"></div>
+  <div class="flying-dragon">🐉</div>
+  <div class="fire-burst">🔥🔥</div>
+  <div class="transition-caption">ENTERING THE ARENA</div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
