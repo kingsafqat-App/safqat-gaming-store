@@ -2,3 +2,6 @@ python-telegram-bot[webhooks]==21.10
 qrcode[pil]
 python-dotenv
 Pillow
+Flask==3.1.0
+flask-cors==5.0.0
+requests==2.32.3
