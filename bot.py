@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from contextlib import contextmanager
 
 import qrcode
+from mini_api import start_api
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from telegram.ext import (
@@ -308,8 +309,8 @@ async def buy_product(query, context, code, plan):
         parse_mode="HTML", reply_markup=back_markup())
     try:
         await context.bot.send_message(ADMIN_ID,
-            f"🟡 <b>KEY DELIVERED</b>\nOrder #{order_id}\nUser: <code>{uid}</code>\n"
-            f"{html.escape(product['name'])} — {html.escape(plan)}\n₹{price}",
+            f"⚡ <b>NEW PURCHASE ALERT — BOT</b>\nOrder #{order_id}\nCustomer: {html.escape(query.from_user.first_name or 'Player')}\nUser: <code>{uid}</code>\n"
+            f"{html.escape(product['name'])} — {html.escape(plan)}\n₹{price}\n✅ KEY DELIVERED",
             parse_mode="HTML")
     except Exception:
         logger.exception("Admin order notification failed")
@@ -342,10 +343,9 @@ async def show_history(update, context):
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=back_markup())
 
 async def show_support(update, context):
-    msg = "🎧 <b>SUPPORT CENTER</b>\n\nAdmin se contact karein."
-    if SUPPORT_PHONE:
-        msg += f"\n📞 {html.escape(SUPPORT_PHONE)}"
-    msg += "\n🆔 Admin ID: <code>8536727781</code>"
+    msg = ("🎧 <b>SUPPORT CENTER</b>\n\n"
+           "Telegram: <a href=\"https://t.me/Safqat007\">@Safqat007</a>\n"
+           "WhatsApp: <a href=\"https://wa.me/919548067627\">+91 95480 67627</a>")
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=back_markup())
 
 # ----- Admin panel and key inventory -----
@@ -648,6 +648,7 @@ def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN Render Environment mein set nahi hai.")
     init_db()
+    start_api()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", show_admin))
@@ -658,14 +659,8 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(error_handler)
 
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
-    if render_url:
-        app.run_webhook(
-            listen="0.0.0.0", port=PORT, url_path=WEBHOOK_PATH,
-            webhook_url=f"{render_url.rstrip('/')}/{WEBHOOK_PATH}",
-            secret_token=WEBHOOK_SECRET, drop_pending_updates=True)
-    else:
-        app.run_polling(drop_pending_updates=True)
+    # Flask Mini App API owns Render's single public PORT; Telegram bot uses long polling.
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
