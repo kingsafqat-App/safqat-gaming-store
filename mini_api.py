@@ -1,7 +1,7 @@
 """Authenticated Telegram Mini App API for SAFQAT GAMING STORE."""
 import os, json, hmac, hashlib, time, sqlite3, base64, urllib.parse, io
 from threading import Thread
-from wsgiref.simple_server import make_server
+from werkzeug.serving import make_server
 from functools import wraps
 from flask import Flask, request, jsonify
 from flask_cors import CORS
