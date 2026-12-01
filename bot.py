@@ -5,6 +5,7 @@ import sqlite3
 import secrets
 from io import BytesIO
 from urllib.parse import urlencode
+from contextlib import contextmanager
 
 import qrcode
 from dotenv import load_dotenv
@@ -30,7 +31,10 @@ DB_PATH = os.getenv("DB_PATH", "store.db")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_urlsafe(32)
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 logger = logging.getLogger(__name__)
 
 RECHARGE_AMOUNTS = [100, 200, 500]
@@ -57,14 +61,22 @@ PRODUCTS = {
 
 # DATABASE
 
-def connect_db():
+@contextmanager
+def db():
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.execute("PRAGMA foreign_keys = ON")
-    return con
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def init_db():
-    with connect_db() as con:
+    with db() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS wallets (
                 user_id INTEGER PRIMARY KEY,
@@ -128,7 +140,7 @@ def home_keyboard():
 # WALLET
 
 def get_balance(user_id):
-    with connect_db() as con:
+    with db() as con:
         row = con.execute(
             "SELECT balance FROM wallets WHERE user_id=?",
             (user_id,)
@@ -140,7 +152,7 @@ def get_balance(user_id):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
-    with connect_db() as con:
+    with db() as con:
         con.execute(
             "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
             (user.id,)
@@ -151,6 +163,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "💰 Add money to your wallet.\n"
         "🛒 Buy products using your wallet balance.\n"
         "📦 Track your orders anytime.",
+        reply_markup=main_menu()
+    )
+
+
+async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    balance = get_balance(user_id)
+
+    await update.message.reply_text(
+        f"💎 YOUR WALLET\n\nAvailable Balance: ₹{balance}",
         reply_markup=main_menu()
     )
 
@@ -217,7 +239,7 @@ async def create_topup(query, user):
         await query.answer("Invalid amount.", show_alert=True)
         return
 
-    with connect_db() as con:
+    with db() as con:
         cur = con.execute(
             "INSERT INTO topups(user_id, amount, status) VALUES(?, ?, ?)",
             (user.id, amount, "pending_payment")
@@ -255,7 +277,7 @@ async def create_topup(query, user):
 async def mark_paid(query, user_id):
     topup_id = int(query.data.split(":")[1])
 
-    with connect_db() as con:
+    with db() as con:
         cur = con.execute(
             """
             UPDATE topups
@@ -272,6 +294,8 @@ async def mark_paid(query, user_id):
             )
             return
 
+    await query.answer("Payment screenshot requested.")
+
     await query.edit_message_text(
         f"📸 Recharge #{topup_id}\n\n"
         "Now send your payment screenshot here.\n"
@@ -285,7 +309,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     message = update.effective_message
 
-    with connect_db() as con:
+    with db() as con:
         topup = con.execute(
             """
             SELECT id, amount FROM topups
@@ -356,7 +380,7 @@ async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception:
         logger.exception("Admin notification failed")
 
-        with connect_db() as con:
+        with db() as con:
             con.execute(
                 """
                 UPDATE topups
@@ -385,7 +409,12 @@ async def admin_decision(query, context):
         await query.answer("Invalid action.", show_alert=True)
         return
 
-    with connect_db() as con:
+    amount = None
+    user_id = None
+    new_balance = None
+    already_processed = False
+
+    with db() as con:
         con.execute("BEGIN IMMEDIATE")
 
         topup = con.execute(
@@ -397,58 +426,55 @@ async def admin_decision(query, context):
         ).fetchone()
 
         if not topup or topup[2] != "pending_admin_review":
-            await query.answer(
-                "Already processed or invalid request.",
-                show_alert=True
-            )
-            return
-
-        user_id, amount, status = topup
-
-        if action == "approve":
-            con.execute(
-                "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
-                (user_id,)
-            )
-
-            # Unique topup_id prevents duplicate credit.
-            cur = con.execute(
-                """
-                INSERT OR IGNORE INTO wallet_transactions
-                (user_id, amount, transaction_type, topup_id)
-                VALUES(?, ?, 'recharge', ?)
-                """,
-                (user_id, amount, topup_id)
-            )
-
-            if cur.rowcount != 1:
-                await query.answer(
-                    "This recharge was already credited.",
-                    show_alert=True
-                )
-                return
-
-            con.execute(
-                "UPDATE wallets SET balance=balance+? WHERE user_id=?",
-                (amount, user_id)
-            )
-
-            con.execute(
-                "UPDATE topups SET status='approved' WHERE id=?",
-                (topup_id,)
-            )
-
-            new_balance = con.execute(
-                "SELECT balance FROM wallets WHERE user_id=?",
-                (user_id,)
-            ).fetchone()[0]
-
+            already_processed = True
         else:
-            con.execute(
-                "UPDATE topups SET status='rejected' WHERE id=?",
-                (topup_id,)
-            )
-            new_balance = None
+            user_id, amount, status = topup
+
+            if action == "approve":
+                con.execute(
+                    "INSERT OR IGNORE INTO wallets(user_id, balance) VALUES(?, 0)",
+                    (user_id,)
+                )
+
+                cur = con.execute(
+                    """
+                    INSERT OR IGNORE INTO wallet_transactions
+                    (user_id, amount, transaction_type, topup_id)
+                    VALUES(?, ?, 'recharge', ?)
+                    """,
+                    (user_id, amount, topup_id)
+                )
+
+                if cur.rowcount == 1:
+                    con.execute(
+                        "UPDATE wallets SET balance=balance+? WHERE user_id=?",
+                        (amount, user_id)
+                    )
+
+                    con.execute(
+                        "UPDATE topups SET status='approved' WHERE id=?",
+                        (topup_id,)
+                    )
+
+                    new_balance = con.execute(
+                        "SELECT balance FROM wallets WHERE user_id=?",
+                        (user_id,)
+                    ).fetchone()[0]
+                else:
+                    already_processed = True
+
+            else:
+                con.execute(
+                    "UPDATE topups SET status='rejected' WHERE id=?",
+                    (topup_id,)
+                )
+
+    if already_processed:
+        await query.answer(
+            "Already processed or invalid request.",
+            show_alert=True
+        )
+        return
 
     await query.answer("Decision saved.")
 
@@ -481,10 +507,13 @@ async def admin_decision(query, context):
 
         result = f"❌ Recharge #{topup_id} REJECTED."
 
-    await query.edit_message_caption(
-        caption=(query.message.caption or "") + "\n\n" + result,
-        reply_markup=None
-    )
+    try:
+        await query.edit_message_caption(
+            caption=(query.message.caption or "") + "\n\n" + result,
+            reply_markup=None
+        )
+    except Exception:
+        logger.exception("Could not update admin message")
 
 
 # PRODUCTS
@@ -538,7 +567,7 @@ async def buy_with_wallet(query, user):
     product = PRODUCTS[key]
     plan, price = product["plans"][plan_id]
 
-    with connect_db() as con:
+    with db() as con:
         con.execute("BEGIN IMMEDIATE")
 
         con.execute(
@@ -601,7 +630,7 @@ async def buy_with_wallet(query, user):
 # ORDER HISTORY
 
 async def show_orders(query, user_id):
-    with connect_db() as con:
+    with db() as con:
         rows = con.execute(
             """
             SELECT id, product, plan, amount, status, created_at
@@ -633,7 +662,7 @@ async def show_orders(query, user_id):
 async def myorders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    with connect_db() as con:
+    with db() as con:
         rows = con.execute(
             """
             SELECT id, product, plan, amount, status
@@ -664,7 +693,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
 
-    with connect_db() as con:
+    with db() as con:
         total = con.execute(
             "SELECT COUNT(*) FROM orders"
         ).fetchone()[0]
